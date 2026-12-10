@@ -1,0 +1,97 @@
+name: HERO4 RNDIS module
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Check out HERO4 webcam v1.3.0
+        uses: actions/checkout@v4
+        with:
+          ref: e6d150e89ec5a069451604de5a699010dccc0b67
+          persist-credentials: false
+      - name: Extract configuration from verified stock firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --output /tmp/HERO4-UPDATE.zip https://device-firmware.gp-static.com/13/HD4.02/camera_fw/05.00.00/UPDATE.zip
+          echo '1d88f5dd7a4fdaa6c1664841996efaf68302b2fe0be89d29eb7bec514124ac7e  /tmp/HERO4-UPDATE.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import pathlib, sys, zipfile, zlib
+          sys.path.insert(0, 'scripts')
+          from fwunpack import sections
+          with zipfile.ZipFile('/tmp/HERO4-UPDATE.zip') as z:
+              fw = z.read('camera_firmware.bin')
+          s = list(sections(fw))[3]
+          kernel = fw[s['start']:s['start'] + s['length']]
+          assert zlib.crc32(kernel) == s['crc']
+          pos = kernel.find(b'IKCFG_ST')
+          assert pos >= 0
+          out = pathlib.Path('firmware/v05.00.00/kernel.config')
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_bytes(zlib.decompressobj(31).decompress(kernel[pos + 8:]))
+          PY
+      - name: Prepare pinned kernel and legacy compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/hero4-kernel"
+          git init "$RUNNER_TEMP/hero4-kernel/linux"
+          git -C "$RUNNER_TEMP/hero4-kernel/linux" fetch --depth 1 https://github.com/evilwombat/linux-hero4.git f30fd5bf6d6c003e8d46836aa0747b22e27497e2
+          git -C "$RUNNER_TEMP/hero4-kernel/linux" checkout --detach FETCH_HEAD
+          docker build -t hero4-build docker
+      - name: Build RNDIS-enabled Ethernet module
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fx 'scripts/config --disable USB_ETH_RNDIS --disable USB_ETH_EEM' scripts/build_modules.sh
+          sed -i 's/--disable USB_ETH_RNDIS/--enable USB_ETH_RNDIS/' scripts/build_modules.sh
+          docker run --rm -v "$RUNNER_TEMP/hero4-kernel:/work" -v "$PWD:/repo" hero4-build /repo/scripts/build_modules.sh
+          grep -Fx 'CONFIG_USB_ETH_RNDIS=y' "$RUNNER_TEMP/hero4-kernel/linux/.config"
+          test -s build/modules/g_ether.ko
+      - name: Compare with original release and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --output /tmp/hero4-webcam-v1.3.0.zip https://github.com/victor-torres/hero4-webcam/releases/download/v1.3.0/hero4-webcam-v1.3.0.zip
+          echo 'e07c05fb3f892ac17ed03279039155db855449a512cff6878f467ba4594d6674  /tmp/hero4-webcam-v1.3.0.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import zipfile,pathlib
+          with zipfile.ZipFile('/tmp/hero4-webcam-v1.3.0.zip') as z:
+              matches = [n for n in z.namelist() if n.endswith('/h4/g_ether.ko') or n == 'h4/g_ether.ko']
+              assert len(matches) == 1, matches
+              pathlib.Path('/tmp/original-g_ether.ko').write_bytes(z.read(matches[0]))
+          PY
+          mkdir -p package
+          cp build/modules/g_ether.ko package/
+          cp "$RUNNER_TEMP/hero4-kernel/linux/.config" package/kernel.config
+          git diff -- scripts/build_modules.sh > package/rndis-build.patch
+          docker run --rm -v "$PWD:/repo" -v /tmp/original-g_ether.ko:/tmp/original-g_ether.ko:ro hero4-build bash -ec '
+            old=/tmp/original-g_ether.ko
+            new=/repo/package/g_ether.ko
+            test "$(modinfo -F vermagic "$old")" = "$(modinfo -F vermagic "$new")"
+            test "$(modinfo -F depends "$old")" = "$(modinfo -F depends "$new")"
+            arm-linux-gnueabi-readelf -h "$new" | grep -E "Machine:.*ARM"
+            strings "$new" | grep -F "RNDIS/Ethernet Gadget"
+            {
+              arm-linux-gnueabi-gcc --version
+              file "$old" "$new"
+              modinfo "$old"
+              modinfo "$new"
+              echo "Additional undefined symbols (review before SD installation):"
+              comm -13 <(arm-linux-gnueabi-nm -u "$old" | awk "{print \$NF}" | sort -u) <(arm-linux-gnueabi-nm -u "$new" | awk "{print \$NF}" | sort -u)
+            } > /repo/package/verification.txt
+          '
+          printf '%s\n' 'Webcam source: e6d150e89ec5a069451604de5a699010dccc0b67' 'Kernel source: f30fd5bf6d6c003e8d46836aa0747b22e27497e2' 'Runtime compatibility is not yet qualified. No firmware update is included.' >> package/verification.txt
+          (cd package && sha256sum g_ether.ko kernel.config rndis-build.patch verification.txt > SHA256SUMS)
+          cat package/verification.txt
+      - name: Publish driver and verification records
+        uses: actions/upload-artifact@v4
+        with:
+          name: hero4-rndis-v1.3.0
+          path: package/
+          if-no-files-found: error
+          retention-days: 14
