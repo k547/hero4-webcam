@@ -83,8 +83,8 @@ jobs:
               modinfo "$new"
               echo "Additional undefined symbols (review before SD installation):"
               comm -13 <(arm-linux-gnueabi-nm -u "$old" | awk "{print \$NF}" | sort -u) <(arm-linux-gnueabi-nm -u "$new" | awk "{print \$NF}" | sort -u)
-            } > /repo/package/verification.txt
-          '
+            }
+          ' > package/verification.txt
           printf '%s\n' 'Webcam source: e6d150e89ec5a069451604de5a699010dccc0b67' 'Kernel source: f30fd5bf6d6c003e8d46836aa0747b22e27497e2' 'Runtime compatibility is not yet qualified. No firmware update is included.' >> package/verification.txt
           (cd package && sha256sum g_ether.ko kernel.config rndis-build.patch verification.txt > SHA256SUMS)
           cat package/verification.txt
